@@ -1,7 +1,7 @@
 {
   "dataset": "AHRQ MEPS 2024 Full-Year Consolidated Public Use File (HC-256)",
   "source_url": "https://meps.ahrq.gov/mepsweb/data_stats/download_data_files_detail.jsp?cboPufNumber=HC-256",
-  "release_vintage": "August 2026 (ASCII file dated 2026-10-29)",
+  "release_vintage": "AHRQ MEPS 2024 HC-256 (h256.dat archive date 2026-10-29)",
   "raw_total_records": 19140,
   "positive_weight_records": 18683,
   "analytic_n": 18634,

@@ -39,9 +39,10 @@ def build_benchmark_chart(data: dict) -> pathlib.Path:
     # Panel A: Interleaved Compute Latency
     ax0 = fig.add_subplot(gs[0, 0], facecolor=PANEL)
     t = data["timings"]
+    arm_kb = data["binaries"]["arm64_neon"]["bytes"] / 1000.0
     labels = [
-        "Raw ARM64\n+ NEON\n(16.6 KB)",
-        "NEON-C\n(-O3)",
+        f"Raw ARM64\n+ NEON\n({arm_kb:.1f} KB)",
+        "NEON-C\n(-O3, 4x)",
         "Scalar-C\n(-O3 no-vec)",
         "Python\nNumPy/SciPy",
     ]
@@ -67,7 +68,7 @@ def build_benchmark_chart(data: dict) -> pathlib.Path:
     )
     ax0.grid(axis="x", color=GRID, linewidth=0.7, linestyle="--")
     ax0.set_axisbelow(True)
-    ax0.set_xlim(0, max(vals) * 1.30)
+    ax0.set_xlim(0, max(vals) * 1.44)
     ax0.tick_params(colors=MUTED, labelsize=8.5)
     for spine in ax0.spines.values():
         spine.set_color(GRID)
@@ -130,9 +131,9 @@ def build_benchmark_chart(data: dict) -> pathlib.Path:
     )
     ax1.axhline(0.0, color=MUTED, linewidth=0.9)
     ax1.set_xticks(x, [nice_names[o["name"]] for o in bin_outs], color=TEXT, fontsize=8.8)
-    ax1.set_ylabel("Concentration Index (negative = pro-poor)", color=MUTED, fontsize=9)
+    ax1.set_ylabel("Concentration Index (< 0 = concentrated among poor)", color=MUTED, fontsize=8.5)
     ax1.set_title(
-        "B. Wagstaff vs Erreygers Reversal (95% Rao-Wu CI)",
+        "B. Wagstaff vs Erreygers (95% Rao-Wu CI)",
         color=TEXT,
         fontsize=10.5,
         fontweight="bold",
@@ -176,7 +177,11 @@ def build_benchmark_chart(data: dict) -> pathlib.Path:
     ax2.invert_yaxis()
     ax2.axvline(0.0, color=MUTED, linewidth=0.9)
     ax2.set_yticks(yc, c_lbls, color=TEXT, fontsize=8.5)
-    ax2.set_xlabel("% Share of Total Pro-Poor Inequality (C = {:.4f})".format(dec["total_C"]), color=MUTED, fontsize=8.5)
+    ax2.set_xlabel(
+        f"% Share of Concentration Among Poor (C = {dec['total_C']:.4f})",
+        color=MUTED,
+        fontsize=8.5,
+    )
     ax2.set_title(
         "C. WDW (2003) Decomposition of Fair/Poor Health",
         color=TEXT,
@@ -257,20 +262,23 @@ def build_header_banner(data: dict) -> pathlib.Path:
     for gy in range(0, h, 56):
         draw.line([(0, gy), (w, gy)], fill="#111827", width=1)
 
-    # Stylized Lorenz / Concentration Curve on the right
+    # Empirical MEPS 2024 Lorenz & Concentration Curves read straight from benchmark_results.json
     x0, y0, pw, ph = 920, 65, 420, 290
     draw.rectangle([x0, y0, x0 + pw, y0 + ph], fill="#121826", outline="#26324A", width=2)
     draw.line([(x0 + 24, y0 + ph - 36), (x0 + pw - 24, y0 + 30)], fill="#475569", width=2)
-    # Pro-poor health concentration curve (above 45-deg line) & expenditure Lorenz curve (below)
-    pts_health = []
-    pts_spend = []
-    for s in range(61):
-        u = s / 60.0
-        yh = u ** 0.62  # pro-poor concentration (C < 0)
-        ys = u ** 3.8   # heavy expenditure tail (Gini ~ 0.78)
-        px = x0 + 24 + u * (pw - 48)
-        pts_health.append((px, y0 + ph - 36 - yh * (ph - 66)))
-        pts_spend.append((px, y0 + ph - 36 - ys * (ph - 66)))
+    curves = data["meps2024_results"]["empirical_curves"]
+    hp = curves["fair_poor_health_concentration"]["p"]
+    hl = curves["fair_poor_health_concentration"]["L"]
+    sp_p = curves["totexp_lorenz"]["p"]
+    sp_l = curves["totexp_lorenz"]["L"]
+    pts_health = [
+        (x0 + 24 + u * (pw - 48), y0 + ph - 36 - yv * (ph - 66))
+        for u, yv in zip(hp, hl)
+    ]
+    pts_spend = [
+        (x0 + 24 + u * (pw - 48), y0 + ph - 36 - yv * (ph - 66))
+        for u, yv in zip(sp_p, sp_l)
+    ]
     draw.line(pts_health, fill=CYAN, width=4)
     draw.line(pts_spend, fill=ROSE, width=4)
 
@@ -299,7 +307,7 @@ def build_header_banner(data: dict) -> pathlib.Path:
     ds = data["dataset"]
 
     pills = [
-        (f"{arm_info['bytes']:,} B Mach-O | 0 libc", CYAN),
+        (f"{arm_info['bytes']:,} B Mach-O | 0 imports", CYAN),
         (f"{arm_info['neon_2d_opcodes']} NEON .2d Ops", EMERALD),
         (f"{arm_ms:.1f} ms ({sp['arm64_vs_python']:.2f}x vs NumPy)", AMBER),
         (f"N={ds['n']:,} | B={ds['bootstrap_reps']:,} PSU Boot", VIOLET),
@@ -317,8 +325,9 @@ def build_header_banner(data: dict) -> pathlib.Path:
         px += tw + 44
 
     tot_gini = data["meps2024_results"]["tails"][0]["gini"]
-    draw.text((x0 + 24, y0 + 16), "Fair/Poor Health C(p) < 0", fill=CYAN, font=f_small)
-    draw.text((x0 + 160, y0 + ph - 22), f"TOTEXP24 Lorenz (G={tot_gini:.3f})", fill=ROSE, font=f_small)
+    fp_c = data["meps2024_results"]["outcomes"][0]["C"]
+    draw.text((x0 + 24, y0 + 16), f"Fair/Poor Health C={fp_c:.3f}", fill=CYAN, font=f_small)
+    draw.text((x0 + 150, y0 + ph - 22), f"TOTEXP24 Lorenz (G={tot_gini:.3f})", fill=ROSE, font=f_small)
     draw.text(
         (64, 366),
         "Kakwani/O'Donnell C  |  Wagstaff W_C  |  Erreygers E_C  |  WDW Decomposition  |  Gini & Expected Shortfall",

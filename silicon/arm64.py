@@ -406,6 +406,95 @@ class Arm64Asm:
         imm7 = (byte_off // 8) & 0x7F
         self.emit(0xA8C00000 | (imm7 << 15) | (_chk_gpr(rt2) << 10) | (31 << 5) | _chk_gpr(rt1))
 
+    def ldr_w_post(self, rt: int, rn: int, byte_off: int) -> None:
+        """LDR Wt, [Xn], #simm9."""
+        if not (-256 <= byte_off <= 255):
+            raise ValueError(f"Invalid ldr_w_post offset {byte_off}")
+        self.emit(0xB8400400 | ((byte_off & 0x1FF) << 12) | (_chk_gpr(rn) << 5) | _chk_gpr(rt))
+
+    def ldp_w_post(self, rt1: int, rt2: int, rn: int, byte_off: int) -> None:
+        """LDP Wt1, Wt2, [Xn], #imm."""
+        if byte_off % 4 != 0 or not (-256 <= byte_off <= 252):
+            raise ValueError(f"Invalid ldp_w_post offset {byte_off}")
+        imm7 = (byte_off // 4) & 0x7F
+        self.emit(
+            0x28C00000
+            | (imm7 << 15)
+            | (_chk_gpr(rt2) << 10)
+            | (_chk_gpr(rn) << 5)
+            | _chk_gpr(rt1)
+        )
+
+    def ldp_d_post(self, vt1: int, vt2: int, rn: int, byte_off: int) -> None:
+        """LDP Dt1, Dt2, [Xn], #imm."""
+        if byte_off % 8 != 0 or not (-512 <= byte_off <= 504):
+            raise ValueError(f"Invalid ldp_d_post offset {byte_off}")
+        imm7 = (byte_off // 8) & 0x7F
+        self.emit(
+            0x6CC00000
+            | (imm7 << 15)
+            | (_chk_v(vt2) << 10)
+            | (_chk_gpr(rn) << 5)
+            | _chk_v(vt1)
+        )
+
+    def stp_d_post(self, vt1: int, vt2: int, rn: int, byte_off: int) -> None:
+        """STP Dt1, Dt2, [Xn], #imm."""
+        if byte_off % 8 != 0 or not (-512 <= byte_off <= 504):
+            raise ValueError(f"Invalid stp_d_post offset {byte_off}")
+        imm7 = (byte_off // 8) & 0x7F
+        self.emit(
+            0x6C800000
+            | (imm7 << 15)
+            | (_chk_v(vt2) << 10)
+            | (_chk_gpr(rn) << 5)
+            | _chk_v(vt1)
+        )
+
+    def ldp_q_post(self, vt1: int, vt2: int, rn: int, byte_off: int) -> None:
+        """LDP Qt1, Qt2, [Xn], #imm."""
+        if byte_off % 16 != 0 or not (-1024 <= byte_off <= 1008):
+            raise ValueError(f"Invalid ldp_q_post offset {byte_off}")
+        imm7 = (byte_off // 16) & 0x7F
+        self.emit(
+            0xACC00000
+            | (imm7 << 15)
+            | (_chk_v(vt2) << 10)
+            | (_chk_gpr(rn) << 5)
+            | _chk_v(vt1)
+        )
+
+    def stp_q_post(self, vt1: int, vt2: int, rn: int, byte_off: int) -> None:
+        """STP Qt1, Qt2, [Xn], #imm."""
+        if byte_off % 16 != 0 or not (-1024 <= byte_off <= 1008):
+            raise ValueError(f"Invalid stp_q_post offset {byte_off}")
+        imm7 = (byte_off // 16) & 0x7F
+        self.emit(
+            0xAC800000
+            | (imm7 << 15)
+            | (_chk_v(vt2) << 10)
+            | (_chk_gpr(rn) << 5)
+            | _chk_v(vt1)
+        )
+
+    def ldr_d_post(self, vt: int, rn: int, byte_off: int) -> None:
+        """LDR Dt, [Xn], #simm9."""
+        if not (-256 <= byte_off <= 255):
+            raise ValueError(f"Invalid ldr_d_post offset {byte_off}")
+        self.emit(0xFC400400 | ((byte_off & 0x1FF) << 12) | (_chk_gpr(rn) << 5) | _chk_v(vt))
+
+    def str_d_post(self, vt: int, rn: int, byte_off: int) -> None:
+        """STR Dt, [Xn], #simm9."""
+        if not (-256 <= byte_off <= 255):
+            raise ValueError(f"Invalid str_d_post offset {byte_off}")
+        self.emit(0xFC000400 | ((byte_off & 0x1FF) << 12) | (_chk_gpr(rn) << 5) | _chk_v(vt))
+
+    def str_b(self, rt: int, rn: int, byte_off: int = 0) -> None:
+        """STRB Wt, [Xn, #byte_off]."""
+        if not (0 <= byte_off <= 0xFFF):
+            raise ValueError(f"Invalid str_b offset {byte_off}")
+        self.emit(0x39000000 | (byte_off << 10) | (_chk_gpr(rn) << 5) | _chk_gpr(rt))
+
     # --- Scalar Double-Precision FP (d0..d31) ---
     def ldr_d(self, vt: int, rn: int, byte_off: int = 0) -> None:
         if byte_off < 0 or byte_off % 8 != 0 or (byte_off // 8) > 0xFFF:

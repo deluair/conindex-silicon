@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from datetime import UTC, datetime
 
 import numpy as np
@@ -25,8 +26,17 @@ import numpy as np
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.fetch_data import COVARIATE_NAMES, OUTCOME_NAMES, TAIL_NAMES
-from silicon.oracle import read_input_pack, read_output_pack, run_oracle
+from scripts.fetch_data import COVARIATE_NAMES, OUTCOME_NAMES, RAW_DIR, TAIL_NAMES, _slice
+from silicon.oracle import (
+    ConindexInput,
+    _boot_se_ci,
+    _centered_midrank_from_groups,
+    _splitmix64_next,
+    _tie_group_bounds,
+    read_input_pack,
+    read_output_pack,
+    run_oracle,
+)
 
 INPUT_PACK = REPO_ROOT / "data" / "processed" / "meps2024_conindex.bin"
 SUMMARY_JSON = REPO_ROOT / "data" / "processed" / "meps2024_summary.json"
@@ -78,6 +88,214 @@ def get_cpu_brand() -> str:
 def get_clang_version() -> str:
     res = subprocess.run(["clang", "--version"], check=True, capture_output=True, text=True)
     return res.stdout.splitlines()[0].strip()
+
+
+def compute_empirical_curve(
+    w: np.ndarray, rank_var: np.ndarray, y: np.ndarray, n_grid: int = 201
+) -> dict:
+    """Compute exact tie-grouped empirical Lorenz / Concentration curve L(p) on [0, 1]."""
+    perm = np.argsort(rank_var, kind="mergesort")
+    ws = w[perm]
+    rs = rank_var[perm]
+    ys = y[perm]
+    bounds = _tie_group_bounds(rs)
+    starts = bounds[:-1]
+    gw = np.add.reduceat(ws, starts)
+    gy = np.add.reduceat(ws * ys, starts)
+    cum_p = np.concatenate(([0.0], np.cumsum(gw) / float(gw.sum())))
+    cum_l = np.concatenate(([0.0], np.cumsum(gy) / float(gy.sum())))
+    grid_p = np.linspace(0.0, 1.0, n_grid)
+    grid_l = np.interp(grid_p, cum_p, cum_l)
+    exact_index = float(1.0 - 2.0 * np.trapezoid(cum_l, cum_p))
+    return {
+        "p": [round(float(v), 5) for v in grid_p],
+        "L": [round(float(v), 6) for v in grid_l],
+        "exact_trapezoid_index": exact_index,
+    }
+
+
+def compute_paired_bootstrap_diffs(inp: ConindexInput) -> dict:
+    """Compute paired Rao-Wu-Yue 95% CIs for W_C and E_C differences (uninsured vs fair/poor)."""
+    perm = np.argsort(inp.rank_var, kind="mergesort")
+    w = inp.w[perm]
+    rank_s = inp.rank_var[perm]
+    y_fp = inp.y[0, perm]  # fair_poor_health
+    y_un = inp.y[2, perm]  # uninsured
+    psu = inp.psu_id[perm]
+    inc_bounds = _tie_group_bounds(rank_s)
+
+    tw0, d0 = _centered_midrank_from_groups(w, inc_bounds)
+    wd0 = w * d0
+    mu_fp0 = float(np.dot(w, y_fp) / tw0)
+    mu_un0 = float(np.dot(w, y_un) / tw0)
+    c_fp0 = float(2.0 * np.dot(wd0, y_fp) / np.dot(w, y_fp))
+    c_un0 = float(2.0 * np.dot(wd0, y_un) / np.dot(w, y_un))
+    w_diff0 = (c_un0 / (1.0 - mu_un0)) - (c_fp0 / (1.0 - mu_fp0))
+    e_diff0 = (4.0 * mu_fp0 * c_fp0) - (4.0 * mu_un0 * c_un0)
+
+    b_reps = inp.boot_reps
+    w_diffs = np.empty(b_reps, dtype=np.float64)
+    e_diffs = np.empty(b_reps, dtype=np.float64)
+    state = inp.seed & 0xFFFFFFFFFFFFFFFF
+    mult = np.empty(inp.p, dtype=np.float64)
+
+    for bi in range(b_reps):
+        mult.fill(0.0)
+        for hi in range(inp.h):
+            s0 = int(inp.stratum_start[hi])
+            nh = int(inp.stratum_npsu[hi])
+            scale = float(nh) / float(nh - 1)
+            for _ in range(nh - 1):
+                state, rnd = _splitmix64_next(state)
+                pick = (rnd * nh) >> 64
+                mult[s0 + pick] += scale
+        wb = w * mult[psu]
+        tot_wb, db = _centered_midrank_from_groups(wb, inc_bounds)
+        wdb = wb * db
+
+        sw_fp = float(np.dot(wb, y_fp))
+        swd_fp = float(np.dot(wdb, y_fp))
+        mu_fp = sw_fp / tot_wb
+        c_fp = (2.0 * swd_fp) / sw_fp
+        w_fp = c_fp / (1.0 - mu_fp)
+        e_fp = (8.0 * swd_fp) / tot_wb
+
+        sw_un = float(np.dot(wb, y_un))
+        swd_un = float(np.dot(wdb, y_un))
+        mu_un = sw_un / tot_wb
+        c_un = (2.0 * swd_un) / sw_un
+        w_un = c_un / (1.0 - mu_un)
+        e_un = (8.0 * swd_un) / tot_wb
+
+        w_diffs[bi] = w_un - w_fp
+        e_diffs[bi] = e_fp - e_un
+
+    se_w, lo_w, hi_w = _boot_se_ci(w_diffs)
+    se_e, lo_e, hi_e = _boot_se_ci(e_diffs)
+    return {
+        "wagstaff_uninsured_minus_fair_poor": {
+            "point_diff": w_diff0,
+            "se": se_w,
+            "ci_lo": lo_w,
+            "ci_hi": hi_w,
+            "spans_zero": bool(lo_w <= 0.0 <= hi_w),
+        },
+        "erreygers_fair_poor_minus_uninsured": {
+            "point_diff": e_diff0,
+            "se": se_e,
+            "ci_lo": lo_e,
+            "ci_hi": hi_e,
+            "spans_zero": bool(lo_e <= 0.0 <= hi_e),
+        },
+    }
+
+
+def compute_chronic_and_tail_diagnostics(inp: ConindexInput) -> tuple[dict, dict]:
+    """Compute exact adult-only chronic sensitivity & strict Q99 exceedance mean from primary MEPS."""
+    # Strict exceedance mean for TOTEXP24 > Q99
+    x0 = inp.x_tail[0]
+    xp = np.argsort(x0, kind="mergesort")
+    xs, ws = x0[xp], inp.w[xp]
+    tw = float(ws.sum())
+    cw = np.cumsum(ws)
+    q99_idx = int(np.searchsorted(cw, 0.99 * tw, side="left"))
+    q99_val = float(xs[q99_idx])
+    strict_mask = xs > q99_val
+    strict_mean = float(np.dot(ws[strict_mask], xs[strict_mask]) / ws[strict_mask].sum())
+    tail_diag = {
+        "totexp_Q99": q99_val,
+        "totexp_strict_exceedance_mean_gt_Q99": strict_mean,
+    }
+
+    # Adult-only chronic sensitivity directly from raw h256dat.zip
+    zpath = RAW_DIR / "h256dat.zip"
+    with zipfile.ZipFile(zpath, "r") as zf, zf.open("h256.dat") as f:
+        raw_lines = [ln.decode("ascii") for ln in f]
+
+    u18_n = 0
+    u18_w = 0.0
+    tot_w = 0.0
+    u18_any_neg_coded0 = 0
+    u18_all4_inapp = 0
+    all6_invalid = 0
+    u18_chron_w = 0.0
+    adult_w: list[float] = []
+    adult_pov: list[float] = []
+    adult_chron: list[float] = []
+
+    for ln in raw_lines:
+        w = float(_slice(ln, "PERWT24F"))
+        if w <= 0.0:
+            continue
+        r53, r42, r31 = int(_slice(ln, "RTHLTH53")), int(_slice(ln, "RTHLTH42")), int(_slice(ln, "RTHLTH31"))
+        rth = r53 if r53 in (1, 2, 3, 4, 5) else (
+            r42 if r42 in (1, 2, 3, 4, 5) else (r31 if r31 in (1, 2, 3, 4, 5) else -1)
+        )
+        if rth < 0:
+            continue
+        age = int(_slice(ln, "AGELAST"))
+        sex = int(_slice(ln, "SEX"))
+        ins = int(_slice(ln, "INSCOV24"))
+        tot = float(_slice(ln, "TOTEXP24"))
+        slf = float(_slice(ln, "TOTSLF24"))
+        er = int(_slice(ln, "ERTOT24"))
+        pov = float(_slice(ln, "POVLEV24"))
+        if age < 0 or sex not in (1, 2) or ins not in (1, 2, 3) or tot < 0 or slf < 0 or er < 0:
+            continue
+
+        diab = int(_slice(ln, "DIABDX_M18"))
+        hibp = int(_slice(ln, "HIBPDX"))
+        asth = int(_slice(ln, "ASTHDX"))
+        arth = int(_slice(ln, "ARTHDX"))
+        chd = int(_slice(ln, "CHDDX"))
+        canc = int(_slice(ln, "CANCERDX"))
+        flags = (diab, hibp, asth, arth, chd, canc)
+        any_c = 1.0 if 1 in flags else 0.0
+        tot_w += w
+        if all(v not in (1, 2) for v in flags):
+            all6_invalid += 1
+        if age < 18:
+            u18_n += 1
+            u18_w += w
+            if any_c == 1.0:
+                u18_chron_w += w
+            if any_c == 0.0 and any(v < 0 for v in flags):
+                u18_any_neg_coded0 += 1
+            if all(v == -1 for v in (hibp, arth, chd, canc)):
+                u18_all4_inapp += 1
+        else:
+            adult_w.append(w)
+            adult_pov.append(pov)
+            adult_chron.append(any_c)
+
+    aw = np.array(adult_w, dtype=np.float64)
+    apov = np.array(adult_pov, dtype=np.float64)
+    ac = np.array(adult_chron, dtype=np.float64)
+    aperm = np.argsort(apov, kind="mergesort")
+    aw_s, apov_s, ac_s = aw[aperm], apov[aperm], ac[aperm]
+    ab = _tie_group_bounds(apov_s)
+    tw_a, d_a = _centered_midrank_from_groups(aw_s, ab)
+    mu_a = float(np.dot(aw_s, ac_s) / tw_a)
+    c_a = float(2.0 * np.dot(aw_s * d_a, ac_s) / np.dot(aw_s, ac_s))
+    w_a = c_a / (1.0 - mu_a)
+    e_a = 4.0 * mu_a * c_a
+
+    chronic_diag = {
+        "adult_only_flags": ["HIBPDX", "ARTHDX", "CHDDX", "CANCERDX"],
+        "all_ages_flags": ["DIABDX_M18", "ASTHDX"],
+        "under18_n": u18_n,
+        "under18_weight_share_pct": round(100.0 * u18_w / tot_w, 2),
+        "under18_prevalence": float(u18_chron_w / u18_w),
+        "under18_any_negative_flag_coded_zero": u18_any_neg_coded0,
+        "under18_all4_adult_only_inapplicable": u18_all4_inapp,
+        "all_ages_all6_invalid_coded_zero": all6_invalid,
+        "adult_18plus_n": len(adult_w),
+        "adult_18plus_prevalence": mu_a,
+        "adult_18plus_C": c_a,
+        "adult_18plus_W_C": w_a,
+        "adult_18plus_E_C": e_a,
+    }
+    return tail_diag, chronic_diag
 
 
 def run_binary_once(binary: pathlib.Path, in_path: pathlib.Path, out_path: pathlib.Path) -> dict:
@@ -292,6 +510,18 @@ def main() -> int:
         )
     sum_decomp = sum(r["contribution"] for r in decomp_rows) + float(arm_out.resid_contrib)
 
+    # Paired Rao-Wu-Yue bootstrap differences, exact empirical curves, chronic & tail diagnostics
+    paired_diffs = compute_paired_bootstrap_diffs(inp)
+    empirical_curves = {
+        "fair_poor_health_concentration": compute_empirical_curve(
+            inp.w, inp.rank_var, inp.y[0], n_grid=201
+        ),
+        "totexp_lorenz": compute_empirical_curve(
+            inp.w, inp.x_tail[0], inp.x_tail[0], n_grid=201
+        ),
+    }
+    tail_diag, chronic_diag = compute_chronic_and_tail_diagnostics(inp)
+
     # Disassembly summary for ARM64 binary
     otool_txt = subprocess.run(
         ["otool", "-tvj", str(BIN_ARM64)],
@@ -381,6 +611,10 @@ def main() -> int:
         "meps2024_results": {
             "outcomes": outcomes_report,
             "tails": tails_report,
+            "tail_diagnostics": tail_diag,
+            "paired_bootstrap_comparisons": paired_diffs,
+            "chronic_coding_sensitivity": chronic_diag,
+            "empirical_curves": empirical_curves,
             "decomposition": {
                 "target": OUTCOME_NAMES[0],
                 "total_C": c0,

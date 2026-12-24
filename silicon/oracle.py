@@ -3,7 +3,7 @@
 Implements the exact O'Donnell et al. (2016) `conindex`, Wagstaff (2005), Erreygers (2009),
 Wagstaff-van Doorslaer-Watanabe (2003) linear decomposition, Lerman-Yitzhaki weighted Gini,
 Rockafellar-Uryasev (2000) weighted Expected Shortfall, and Rao-Wu-Yue (1992) stratified-PSU
-reweighted bootstrap (SplitMix64 + UMULH unbiased range reduction) without re-sorting.
+reweighted bootstrap (SplitMix64 + UMULH near-unbiased range reduction) without re-sorting.
 """
 
 from __future__ import annotations
@@ -278,7 +278,9 @@ def run_oracle(inp: ConindexInput) -> ConindexOutput:
         if mu == 0.0:
             raise ValueError(f"Zero mean for outcome {mi} (EXIT_ZERO_MEAN)")
         is_bin = bool((inp.binary_mask >> mi) & 1)
-        if is_bin and (mu <= 0.0 or mu >= 1.0):
+        if is_bin and (
+            mu <= 0.0 or mu >= 1.0 or ((1.0 - mu) <= 1e-12 and bool(np.all(ym[w > 0.0] >= 1.0)))
+        ):
             raise ValueError(f"Degenerate binary outcome {mi} (EXIT_DEGENERATE_BINARY)")
         c_val = (2.0 * sum_wyd) / sum_wy
         w_val = c_val / (1.0 - mu) if is_bin else 0.0
@@ -387,7 +389,11 @@ def run_oracle(inp: ConindexInput) -> ConindexOutput:
                 sum_wyd = float(np.dot(wdb, ym))
                 mu_b = sum_wy / tot_wb
                 is_bin = bool((inp.binary_mask >> mi) & 1)
-                if is_bin and (mu_b <= 0.0 or mu_b >= 1.0):
+                if is_bin and (
+                    mu_b <= 0.0
+                    or mu_b >= 1.0
+                    or ((1.0 - mu_b) <= 1e-12 and bool(np.all(ym[wb > 0.0] >= 1.0)))
+                ):
                     raise ValueError("Degenerate binary bootstrap mean (EXIT_SPARSE_BOOT)")
                 cb = (2.0 * sum_wyd) / sum_wy
                 boot_c[mi, bi] = cb

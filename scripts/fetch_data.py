@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Fetch, parse, pack, and verify AHRQ MEPS 2024 Full-Year Consolidated PUF (HC-256).
 
-Default mode is read-only `--verify`, which enforces exact file presence and SHA-256
-integrity against `data/manifest.json` without touching the network or modifying files.
-Use `--refresh` (mutually exclusive with `--verify`) to download raw primary-source
-files from meps.ahrq.gov, rebuild the binary kernel input pack, and rewrite the manifest.
+Default mode is read-only `--verify`, which enforces the exact required file inventory
+and SHA-256 integrity against `data/manifest.json` without touching the network or
+modifying files. Use `--refresh` to download raw primary-source files from meps.ahrq.gov,
+rebuild the binary kernel input pack, and fail closed against the committed manifest pins.
+Updating `data/manifest.json` pins requires explicit `--repin`.
 """
 
 from __future__ import annotations
@@ -36,6 +37,15 @@ MEPS_SOURCES = {
 
 BIN_PATH = PROC_DIR / "meps2024_conindex.bin"
 SUMMARY_PATH = PROC_DIR / "meps2024_summary.json"
+
+REQUIRED_MANIFEST_FILES = frozenset(
+    {
+        "data/raw/h256dat.zip",
+        "data/raw/h256stu.txt",
+        "data/processed/meps2024_conindex.bin",
+        "data/processed/meps2024_summary.json",
+    }
+)
 
 # Fixed-width 1-indexed column positions verified directly against AHRQ h256stu.txt
 COL_SPECS = {
@@ -188,8 +198,11 @@ def build_meps_pack(zip_path: pathlib.Path, stu_path: pathlib.Path) -> dict:
         if token not in stu_text:
             raise ValueError(f"Column spec mismatch for {var}: '{token}' not found in h256stu.txt")
 
-    with zipfile.ZipFile(zip_path, "r") as zf, zf.open("h256.dat") as f:
-        raw_lines = [ln.decode("ascii") for ln in f]
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        dat_info = zf.getinfo("h256.dat")
+        dat_date = f"{dat_info.date_time[0]:04d}-{dat_info.date_time[1]:02d}-{dat_info.date_time[2]:02d}"
+        with zf.open("h256.dat") as f:
+            raw_lines = [ln.decode("ascii") for ln in f]
 
     total_rows = len(raw_lines)
     pos_weight_rows = 0
@@ -313,7 +326,7 @@ def build_meps_pack(zip_path: pathlib.Path, stu_path: pathlib.Path) -> dict:
     summary = {
         "dataset": "AHRQ MEPS 2024 Full-Year Consolidated Public Use File (HC-256)",
         "source_url": "https://meps.ahrq.gov/mepsweb/data_stats/download_data_files_detail.jsp?cboPufNumber=HC-256",
-        "release_vintage": "August 2026 (ASCII file dated 2026-10-29)",
+        "release_vintage": f"AHRQ MEPS 2024 HC-256 (h256.dat archive date {dat_date})",
         "raw_total_records": total_rows,
         "positive_weight_records": pos_weight_rows,
         "analytic_n": len(w_list),
@@ -372,28 +385,42 @@ def write_manifest() -> dict:
     return manifest
 
 
-def verify_manifest() -> int:
-    if not MANIFEST_PATH.exists():
-        print(f"ERROR: manifest missing at {MANIFEST_PATH}", file=sys.stderr)
+def verify_manifest(
+    manifest_path: pathlib.Path = MANIFEST_PATH,
+    repo_root: pathlib.Path = REPO_ROOT,
+) -> int:
+    if not manifest_path.exists():
+        print(f"ERROR: manifest missing at {manifest_path}", file=sys.stderr)
         return 1
 
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     pinned_files: dict = manifest.get("files", {})
-    if not pinned_files:
+    if not isinstance(pinned_files, dict) or not pinned_files:
         print("ERROR: manifest has empty files map", file=sys.stderr)
+        return 1
+
+    # Fail closed: manifest MUST declare the exact required primary + processed inventory
+    manifest_keys = set(pinned_files.keys())
+    if manifest_keys != REQUIRED_MANIFEST_FILES:
+        missing_in_manifest = sorted(REQUIRED_MANIFEST_FILES - manifest_keys)
+        extra_in_manifest = sorted(manifest_keys - REQUIRED_MANIFEST_FILES)
+        print(
+            "ERROR: manifest file inventory mismatch: "
+            f"missing={missing_in_manifest}, unexpected={extra_in_manifest}",
+            file=sys.stderr,
+        )
         return 1
 
     # Enforce exact file set under data/raw and data/processed (no stale/extra artifacts)
     actual_rel: set[str] = set()
-    for subdir in (RAW_DIR, PROC_DIR):
+    for subdir in (repo_root / "data" / "raw", repo_root / "data" / "processed"):
         if subdir.exists():
             for p in subdir.rglob("*"):
                 if p.is_file():
-                    actual_rel.add(p.relative_to(REPO_ROOT).as_posix())
+                    actual_rel.add(p.relative_to(repo_root).as_posix())
 
-    expected_rel = set(pinned_files.keys())
-    extra = sorted(actual_rel - expected_rel)
-    missing = sorted(expected_rel - actual_rel)
+    extra = sorted(actual_rel - REQUIRED_MANIFEST_FILES)
+    missing = sorted(REQUIRED_MANIFEST_FILES - actual_rel)
     if missing:
         print(f"ERROR: missing pinned data files: {missing}", file=sys.stderr)
         return 1
@@ -401,24 +428,28 @@ def verify_manifest() -> int:
         print(f"ERROR: unexpected unpinned data files: {extra}", file=sys.stderr)
         return 1
 
-    for rel, meta in sorted(pinned_files.items()):
-        path = REPO_ROOT / rel
+    for rel in sorted(REQUIRED_MANIFEST_FILES):
+        meta = pinned_files[rel]
+        path = repo_root / rel
         actual_bytes = path.stat().st_size
         actual_sha = sha256_file(path)
-        if actual_bytes != meta["bytes"]:
+        if actual_bytes != meta.get("bytes"):
             print(
-                f"ERROR: size mismatch for {rel}: expected {meta['bytes']}, got {actual_bytes}",
+                f"ERROR: size mismatch for {rel}: expected {meta.get('bytes')}, got {actual_bytes}",
                 file=sys.stderr,
             )
             return 1
-        if actual_sha != meta["sha256"]:
+        if actual_sha != meta.get("sha256"):
             print(
-                f"ERROR: SHA-256 mismatch for {rel}: expected {meta['sha256']}, got {actual_sha}",
+                f"ERROR: SHA-256 mismatch for {rel}: expected {meta.get('sha256')}, got {actual_sha}",
                 file=sys.stderr,
             )
             return 1
 
-    print(f"PASS: verified {len(pinned_files)} pinned MEPS HC-256 files against data/manifest.json")
+    print(
+        f"PASS: verified exact {len(REQUIRED_MANIFEST_FILES)} pinned MEPS HC-256 files "
+        "against data/manifest.json"
+    )
     return 0
 
 
@@ -428,14 +459,25 @@ def main() -> int:
     group.add_argument(
         "--verify",
         action="store_true",
-        help="Read-only verification of pinned files against data/manifest.json (default).",
+        help="Read-only verification of exact required files against data/manifest.json (default).",
     )
     group.add_argument(
         "--refresh",
         action="store_true",
-        help="Download fresh MEPS HC-256 files from AHRQ, rebuild binary pack, and update manifest.",
+        help=(
+            "Download MEPS HC-256 files from AHRQ, rebuild binary pack, and verify against "
+            "committed data/manifest.json (fails closed unless --repin is also passed)."
+        ),
+    )
+    parser.add_argument(
+        "--repin",
+        action="store_true",
+        help="Explicitly update data/manifest.json pins after rebuilding from raw AHRQ files.",
     )
     args = parser.parse_args()
+
+    if args.verify and args.repin:
+        parser.error("--repin cannot be combined with read-only --verify")
 
     if args.refresh:
         for fname, url in MEPS_SOURCES.items():
@@ -443,11 +485,21 @@ def main() -> int:
             print(f"Downloading {url} -> {dest.relative_to(REPO_ROOT)}")
             download_file(url, dest)
         summary = build_meps_pack(RAW_DIR / "h256dat.zip", RAW_DIR / "h256stu.txt")
-        write_manifest()
+        if args.repin:
+            write_manifest()
+            print("Updated data/manifest.json pins (--repin).")
         print(
             f"Refreshed MEPS HC-256: N={summary['analytic_n']:,}, "
             f"strata={summary['strata_count']}, PSUs={summary['psu_count']}, "
             f"pack={summary['binary_pack_bytes']:,} B"
+        )
+        return verify_manifest()
+
+    if args.repin:
+        summary = build_meps_pack(RAW_DIR / "h256dat.zip", RAW_DIR / "h256stu.txt")
+        write_manifest()
+        print(
+            f"Rebuilt and re-pinned MEPS HC-256 from local raw files: N={summary['analytic_n']:,}"
         )
         return verify_manifest()
 

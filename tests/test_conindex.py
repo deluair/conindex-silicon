@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import pathlib
@@ -14,13 +15,14 @@ import tempfile
 import numpy as np
 import pytest
 
-from scripts.fetch_data import pack_conindex_input
+from scripts.fetch_data import pack_conindex_input, sha256_file, verify_manifest
 from silicon.oracle import (
     EXIT_ALIAS_OUT,
     EXIT_DEGENERATE_BINARY,
     EXIT_EQUAL_INCOME,
     EXIT_MAGIC_OR_DIMS,
     EXIT_NONFINITE_INPUT,
+    EXIT_NONFINITE_OUTPUT,
     EXIT_OK,
     EXIT_OPEN_IN,
     EXIT_OPEN_OUT,
@@ -28,6 +30,7 @@ from silicon.oracle import (
     EXIT_SPARSE_BOOT,
     EXIT_SPARSE_STRATA,
     EXIT_STAT_IN,
+    EXIT_TRUNC_OR_WRITE_OUT,
     EXIT_USAGE,
     EXIT_ZERO_MEAN,
     read_input_pack,
@@ -153,18 +156,26 @@ def test_arm64_binary_size_codesign_nm_and_disassembly() -> None:
             assert mnemonic == "fmov" and re.match(r"d\d+,\s*xzr$", operands.strip()), (
                 f"Unexpected xzr use: {ln}"
             )
-        # sp only in frame sub/add, mov x28, sp, or stack load/store [sp, ...]
+        # sp only in frame sub/add, mov x28/x29, sp, or stack load/store [sp, ...]
         if re.search(r"\bsp\b", full_op):
             allowed_sp = (
                 (mnemonic in ("sub", "add") and operands.startswith("sp, sp,"))
-                or (mnemonic == "mov" and operands.strip() == "x28, sp")
+                or (mnemonic == "mov" and operands.strip() in ("x28, sp", "x29, sp"))
                 or (mnemonic in ("ldr", "ldrh", "str", "stp", "ldp") and "[sp" in operands)
             )
             assert allowed_sp, f"Unexpected SP use: {ln}"
+        # Strict Darwin ABI frame-pointer check: x29/w29 ONLY in prologue/epilogue!
+        assert not re.search(r"\bw29\b", full_op), f"Forbidden w29 use: {ln}"
+        if re.search(r"\bx29\b", full_op):
+            allowed_fp = (
+                (mnemonic == "mov" and operands.strip() == "x29, sp")
+                or (mnemonic in ("stp", "ldp") and operands.startswith("x29, x30, [sp"))
+            )
+            assert allowed_fp, f"Darwin ABI violation (x29 used outside FP prologue/epilogue): {ln}"
         if ".2d" in full_op:
             neon_count += 1
 
-    assert neon_count >= 25, f"Expected >= 25 genuine NEON .2d opcodes, found {neon_count}"
+    assert neon_count >= 60, f"Expected >= 60 genuine NEON .2d opcodes, found {neon_count}"
 
 
 # ------------------------------------------------------------------
@@ -317,13 +328,25 @@ def test_exact_exit_codes_and_guards(binary: pathlib.Path) -> None:
         # EXIT_OPEN_OUT (8)
         assert _run_rc(binary, valid_in, d / "no_such_dir" / "out.bin") == EXIT_OPEN_OUT
 
-        # EXIT_ALIAS_OUT (9): same path AND hardlink/symlink alias; input MUST remain intact!
+        # EXIT_ALIAS_OUT (9): same path, symlink, AND hardlink alias; input MUST remain intact!
         assert _run_rc(binary, valid_in, valid_in) == EXIT_ALIAS_OUT
         assert hashlib.sha256(valid_in.read_bytes()).hexdigest() == valid_sha
         sym = d / "alias_sym.bin"
         os.symlink(valid_in, sym)
         assert _run_rc(binary, valid_in, sym) == EXIT_ALIAS_OUT
         assert hashlib.sha256(valid_in.read_bytes()).hexdigest() == valid_sha
+        hlink = d / "alias_hard.bin"
+        os.link(valid_in, hlink)
+        assert _run_rc(binary, valid_in, hlink) == EXIT_ALIAS_OUT
+        assert hashlib.sha256(valid_in.read_bytes()).hexdigest() == valid_sha
+
+        # EXIT_TRUNC_OR_WRITE_OUT (10): ftruncate on non-regular pipe /dev/fd/1 fails cleanly
+        pipe_proc = subprocess.run(
+            [str(binary), str(valid_in), "/dev/fd/1"],
+            check=False,
+            capture_output=True,
+        )
+        assert pipe_proc.returncode == EXIT_TRUNC_OR_WRITE_OUT
 
         # EXIT_NONFINITE_INPUT (11): NaN, +Inf, -Inf, w<=0, x<0, binary y>1, psu>=P
         for bad_val in (float("nan"), float("inf"), float("-inf")):
@@ -400,3 +423,122 @@ def test_exact_exit_codes_and_guards(binary: pathlib.Path) -> None:
         col = np.linspace(1.0, 24.0, 24)
         (d / "singx.bin").write_bytes(_make_synthetic_pack(z=np.vstack([col, col])))
         assert _run_rc(binary, d / "singx.bin", d / "o.bin") == EXIT_SINGULAR_X
+
+        # EXIT_NONFINITE_OUTPUT (18): finite extreme inputs causing +Inf/NaN output
+        y_huge = np.array([[1e308, 1e308, 1e308, 1e308]], dtype=np.float64)
+        (d / "ovfout.bin").write_bytes(
+            pack_conindex_input(
+                w=np.ones(4, dtype=np.float64),
+                rank_var=np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
+                y=y_huge,
+                x_tail=np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float64),
+                z=np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float64),
+                psu_id=np.array([0, 1, 0, 1], dtype=np.uint32),
+                stratum_start=np.array([0], dtype=np.uint32),
+                stratum_npsu=np.array([2], dtype=np.uint32),
+                binary_mask=0,
+                boot_reps=0,
+                seed=1,
+            )
+        )
+        assert _run_rc(binary, d / "ovfout.bin", d / "o.bin") == EXIT_NONFINITE_OUTPUT
+
+        # CRITICAL regression: 32-bit PSU cursor overflow (0x80000001 + 0x80000001 == 2 mod 2^32)
+        base_ovf = bytearray(
+            pack_conindex_input(
+                w=np.ones(4, dtype=np.float64),
+                rank_var=np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64),
+                y=np.array([[0.0, 1.0, 0.0, 1.0]], dtype=np.float64),
+                x_tail=np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float64),
+                z=np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float64),
+                psu_id=np.array([0, 1, 0, 1], dtype=np.uint32),
+                stratum_start=np.array([0, 2], dtype=np.uint32),
+                stratum_npsu=np.array([2, 2], dtype=np.uint32),
+                binary_mask=1,
+                boot_reps=4,
+                seed=1,
+            )
+        )
+        # Patch header P=2, s_start=[0, 0x80000001], s_npsu=[0x80000001, 0x80000001]
+        struct.pack_into("<I", base_ovf, 28, 2)
+        struct.pack_into("<IIII", base_ovf, len(base_ovf) - 16, 0, 0x80000001, 0x80000001, 0x80000001)
+        (d / "psu_ovf.bin").write_bytes(bytes(base_ovf))
+        assert _run_rc(binary, d / "psu_ovf.bin", d / "o.bin") == EXIT_SPARSE_STRATA
+
+        # MAJOR regression: 17 actual MEPS fair/poor=1 respondents -> exact EXIT_DEGENERATE_BINARY (13)
+        meps = read_input_pack(MEPS_PACK)
+        idx17 = np.flatnonzero(meps.y[0] == 1.0)[:17]
+        assert len(idx17) == 17
+        (d / "meps17_all1.bin").write_bytes(
+            pack_conindex_input(
+                w=meps.w[idx17],
+                rank_var=meps.rank_var[idx17],
+                y=meps.y[:1, idx17],
+                x_tail=np.maximum(meps.x_tail[:1, idx17], 1.0),
+                z=meps.z[:2, idx17],
+                psu_id=np.array([i % 2 for i in range(17)], dtype=np.uint32),
+                stratum_start=np.array([0], dtype=np.uint32),
+                stratum_npsu=np.array([2], dtype=np.uint32),
+                binary_mask=1,
+                boot_reps=0,
+                seed=1,
+            )
+        )
+        assert _run_rc(binary, d / "meps17_all1.bin", d / "o.bin") == EXIT_DEGENERATE_BINARY
+
+
+# ------------------------------------------------------------------
+# 5. Fail-Closed Manifest Inventory Verification
+# ------------------------------------------------------------------
+def test_manifest_verify_fails_closed_on_reduced_or_extra_manifest() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        raw_dir = root / "data" / "raw"
+        proc_dir = root / "data" / "processed"
+        raw_dir.mkdir(parents=True)
+        proc_dir.mkdir(parents=True)
+
+        one_file = raw_dir / "h256stu.txt"
+        one_file.write_bytes(b"stub")
+        mpath = root / "data" / "manifest.json"
+        mpath.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "files": {
+                        "data/raw/h256stu.txt": {
+                            "bytes": one_file.stat().st_size,
+                            "sha256": sha256_file(one_file),
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        # Reduced 1-entry manifest MUST fail closed even when its 1 file matches!
+        assert verify_manifest(manifest_path=mpath, repo_root=root) == 1
+
+        # Extra unexpected file in manifest MUST also fail closed!
+        for rel in (
+            "data/raw/h256dat.zip",
+            "data/processed/meps2024_conindex.bin",
+            "data/processed/meps2024_summary.json",
+            "data/raw/extra.txt",
+        ):
+            p = root / rel
+            p.write_bytes(b"stub")
+        files_map = {
+            rel: {
+                "bytes": (root / rel).stat().st_size,
+                "sha256": sha256_file(root / rel),
+            }
+            for rel in (
+                "data/raw/h256dat.zip",
+                "data/raw/h256stu.txt",
+                "data/processed/meps2024_conindex.bin",
+                "data/processed/meps2024_summary.json",
+                "data/raw/extra.txt",
+            )
+        }
+        mpath.write_text(json.dumps({"schema_version": 1, "files": files_map}), encoding="utf-8")
+        assert verify_manifest(manifest_path=mpath, repo_root=root) == 1

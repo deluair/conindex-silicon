@@ -7,6 +7,7 @@ build/
 *.o
 *.dSYM/
 .DS_Store
+.local/
 data/raw/*.zip
 data/raw/*.dat
 data/raw/*.txt

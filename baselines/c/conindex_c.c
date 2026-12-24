@@ -101,6 +101,21 @@ static inline int is_finite_f64(double x) {
     return (bits & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
 }
 
+static void pretouch_buf(void *ptr, size_t nbytes) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    for (size_t off = 0; off < nbytes; off += 4096) {
+        p[off] = 0;
+    }
+    if (nbytes > 0) p[nbytes - 1] = 0;
+}
+
+static int binary_is_all_one_weighted(const double *w, const double *y, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) {
+        if (w[i] > 0.0 && y[i] < 1.0) return 0;
+    }
+    return 1;
+}
+
 static int read_all(int fd, void *buf, size_t nbytes) {
     uint8_t *p = (uint8_t *)buf;
     size_t got = 0;
@@ -388,17 +403,19 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Validate strata structure */
-    uint32_t cursor = 0;
+    /* Validate strata structure (64-bit cursor + pre-addition overflow guard) */
+    uint64_t cursor = 0;
     for (uint32_t h = 0; h < H; h++) {
-        if (s_start[h] != cursor || (B >= 2 && s_npsu[h] < 2) || s_npsu[h] == 0) {
+        uint32_t nh = s_npsu[h];
+        if ((uint64_t)s_start[h] != cursor || nh == 0 || (B >= 2 && nh < 2) ||
+            (uint64_t)nh > (uint64_t)P - cursor) {
             free(in_buf);
             close(fd_in);
             return EXIT_SPARSE_STRATA;
         }
-        cursor += s_npsu[h];
+        cursor += (uint64_t)nh;
     }
-    if (cursor != P) {
+    if (cursor != (uint64_t)P) {
         free(in_buf);
         close(fd_in);
         return EXIT_SPARSE_STRATA;
@@ -435,6 +452,28 @@ int main(int argc, char **argv) {
         (B >= 2 && (!boot_store || !boot_tmp))) {
         return EXIT_ALLOC;
     }
+
+    /* Pre-touch workspace identically across all 3 binaries before compute timer */
+    pretouch_buf(perm, (size_t)N * sizeof(uint32_t));
+    pretouch_buf(perm_tmp, (size_t)N * sizeof(uint32_t));
+    pretouch_buf(w_s, (size_t)N * sizeof(double));
+    pretouch_buf(rank_s, (size_t)N * sizeof(double));
+    pretouch_buf(y_s, (size_t)M * N * sizeof(double));
+    pretouch_buf(z_s, (size_t)K * N * sizeof(double));
+    pretouch_buf(psu_s, (size_t)N * sizeof(uint32_t));
+    pretouch_buf(inc_bounds, (size_t)(N + 1) * sizeof(uint32_t));
+    pretouch_buf(d_buf, (size_t)N * sizeof(double));
+    pretouch_buf(wb_buf, (size_t)N * sizeof(double));
+    pretouch_buf(x_s, (size_t)T * N * sizeof(double));
+    pretouch_buf(wx_s, (size_t)T * N * sizeof(double));
+    pretouch_buf(psux_s, (size_t)T * N * sizeof(uint32_t));
+    pretouch_buf(x_bounds, (size_t)T * (N + 1) * sizeof(uint32_t));
+    pretouch_buf(mult, (size_t)P * sizeof(double));
+    if (B >= 2) {
+        pretouch_buf(boot_store, n_boot_series * B * sizeof(double));
+        pretouch_buf(boot_tmp, (size_t)B * sizeof(double));
+    }
+    pretouch_buf(out_buf, out_size);
 
     int rc = EXIT_OK;
     double *out_vals = (double *)(out_buf + 64);
@@ -488,7 +527,8 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
         int is_bin = (int)((hdr.binary_mask >> m) & 1U);
-        if (is_bin && (mu <= 0.0 || mu >= 1.0)) {
+        if (is_bin &&
+            (mu <= 0.0 || mu >= 1.0 || ((1.0 - mu) <= 1e-12 && binary_is_all_one_weighted(w_s, ym, N)))) {
             rc = EXIT_DEGENERATE_BINARY;
             goto cleanup;
         }
@@ -673,7 +713,9 @@ int main(int argc, char **argv) {
                 }
                 double mu_b = sum_wy / tot_wb;
                 int is_bin = (int)((hdr.binary_mask >> m) & 1U);
-                if (is_bin && (mu_b <= 0.0 || mu_b >= 1.0)) {
+                if (is_bin &&
+                    (mu_b <= 0.0 || mu_b >= 1.0 ||
+                     ((1.0 - mu_b) <= 1e-12 && binary_is_all_one_weighted(wb_buf, ym, N)))) {
                     rc = EXIT_SPARSE_BOOT;
                     goto cleanup;
                 }
@@ -768,8 +810,12 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     struct stat st_out;
-    if (fstat(fd_out, &st_out) != 0 ||
-        (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino)) {
+    if (fstat(fd_out, &st_out) != 0) {
+        close(fd_out);
+        rc = EXIT_TRUNC_OR_WRITE_OUT;
+        goto cleanup;
+    }
+    if (st_out.st_dev == st_in.st_dev && st_out.st_ino == st_in.st_ino) {
         close(fd_out);
         rc = EXIT_ALIAS_OUT;
         goto cleanup;
@@ -800,7 +846,10 @@ int main(int argc, char **argv) {
         rc = EXIT_TRUNC_OR_WRITE_OUT;
         goto cleanup;
     }
-    close(fd_out);
+    if (close(fd_out) != 0) {
+        rc = EXIT_TRUNC_OR_WRITE_OUT;
+        goto cleanup;
+    }
 
 cleanup:
     free(out_buf);

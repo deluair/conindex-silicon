@@ -6,8 +6,8 @@
       "sha256": "24acd2c757d628bba5e4866ed3d7ca9b1c5fa389b9421b2f3f6c7aa5eb31c6fe"
     },
     "data/processed/meps2024_summary.json": {
-      "bytes": 1270,
-      "sha256": "728d6a9c1039e784718e53cb5e619a62713c9c99d1389de6bf743c3dcc05ea85"
+      "bytes": 1285,
+      "sha256": "436d035fb12fb25cad7145a65b9e438f39a8e9552e93c46ec25385d599f46cee"
     },
     "data/raw/h256dat.zip": {
       "bytes": 6125967,
@@ -20,6 +20,6 @@
       "url": "https://meps.ahrq.gov/mepsweb/data_stats/download_data/pufs/h256/h256stu.txt"
     }
   },
-  "generated_utc": "2026-12-24T15:07:42Z",
+  "generated_utc": "2026-12-24T15:54:09Z",
   "schema_version": 1
 }
