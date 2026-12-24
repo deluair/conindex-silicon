@@ -1,0 +1,25 @@
+{
+  "dataset": "AHRQ MEPS 2024 Full-Year Consolidated PUF (HC-256)",
+  "files": {
+    "data/processed/meps2024_conindex.bin": {
+      "bytes": 2609664,
+      "sha256": "24acd2c757d628bba5e4866ed3d7ca9b1c5fa389b9421b2f3f6c7aa5eb31c6fe"
+    },
+    "data/processed/meps2024_summary.json": {
+      "bytes": 1270,
+      "sha256": "728d6a9c1039e784718e53cb5e619a62713c9c99d1389de6bf743c3dcc05ea85"
+    },
+    "data/raw/h256dat.zip": {
+      "bytes": 6125967,
+      "sha256": "334d0515e4d7973f1bd365ada73dcdd38b5b32ab7f5f745b1badf61e552550e9",
+      "url": "https://meps.ahrq.gov/mepsweb/data_files/pufs/h256/h256dat.zip"
+    },
+    "data/raw/h256stu.txt": {
+      "bytes": 418362,
+      "sha256": "1ac6107bbd15856c3f1d4d9bc6db32501ea260543b91eb8d86e5dd4f1e5e3736",
+      "url": "https://meps.ahrq.gov/mepsweb/data_stats/download_data/pufs/h256/h256stu.txt"
+    }
+  },
+  "generated_utc": "2026-12-24T15:07:42Z",
+  "schema_version": 1
+}

@@ -1,0 +1,48 @@
+{
+  "dataset": "AHRQ MEPS 2024 Full-Year Consolidated Public Use File (HC-256)",
+  "source_url": "https://meps.ahrq.gov/mepsweb/data_stats/download_data_files_detail.jsp?cboPufNumber=HC-256",
+  "release_vintage": "August 2026 (ASCII file dated 2026-10-29)",
+  "raw_total_records": 19140,
+  "positive_weight_records": 18683,
+  "analytic_n": 18634,
+  "dropped_missing_rthlth": 49,
+  "weighted_population": 338864218.89238,
+  "rank_variable": "POVLEV24",
+  "rank_unique_values": 7185,
+  "rank_zero_count": 583,
+  "rank_negative_count": 10,
+  "rank_min": -954.0,
+  "rank_max": 5068.4,
+  "faminc24_min": -155693.0,
+  "faminc24_max": 1038858.0,
+  "strata_count": 105,
+  "psu_count": 264,
+  "min_psus_per_stratum": 2,
+  "max_psus_per_stratum": 5,
+  "outcomes": [
+    "fair_poor_health",
+    "any_er_visit",
+    "uninsured",
+    "any_chronic",
+    "totexp",
+    "totslf"
+  ],
+  "outcome_binary_mask": 15,
+  "tail_variables": [
+    "totexp",
+    "totslf"
+  ],
+  "decomposition_target": "fair_poor_health",
+  "decomposition_covariates": [
+    "ln_pov_pos",
+    "age_decades",
+    "age_decades_sq",
+    "female",
+    "public_only_ins",
+    "uninsured",
+    "any_chronic"
+  ],
+  "bootstrap_reps": 2000,
+  "bootstrap_seed_hex": "0x20240256C01D1E55",
+  "binary_pack_bytes": 2609664
+}

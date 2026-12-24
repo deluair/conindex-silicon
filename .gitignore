@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+build/
+*.o
+*.dSYM/
+.DS_Store
+data/raw/*.zip
+data/raw/*.dat
+data/raw/*.txt
+data/processed/*.bin
