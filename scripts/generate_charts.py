@@ -42,7 +42,7 @@ def build_benchmark_chart(data: dict) -> pathlib.Path:
     arm_kb = data["binaries"]["arm64_neon"]["bytes"] / 1000.0
     labels = [
         f"Raw ARM64\n+ NEON\n({arm_kb:.1f} KB)",
-        "NEON-C\n(-O3, 4x)",
+        "NEON-C\n(-O3,\n-mcpu=native)",
         "Scalar-C\n(-O3 no-vec)",
         "Python\nNumPy/SciPy",
     ]
@@ -222,7 +222,7 @@ def build_benchmark_chart(data: dict) -> pathlib.Path:
         fontweight="bold",
         y=0.985,
     )
-    fig.subplots_adjust(left=0.09, right=0.985, top=0.86, bottom=0.14)
+    fig.subplots_adjust(left=0.10, right=0.985, top=0.86, bottom=0.14)
     out = ASSETS_DIR / "conindex_benchmark.png"
     fig.savefig(out, facecolor=BG, dpi=220)
     plt.close(fig)

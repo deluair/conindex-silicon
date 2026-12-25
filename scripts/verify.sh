@@ -26,7 +26,7 @@ BINARY_EXTS = {".png", ".jpg", ".jpeg", ".bin", ".zip", ".pdf", ".pyc"}
 BINARY_PATHS = {"dist/conindex_arm64"}
 
 # Generic structural leak patterns (zero personal identifiers embedded in tracked code)
-ABS_HOME_RE = re.compile(r"(/Users/[A-Za-z0-9._-]+|/home/[A-Za-z0-9._-]+|C:\\\\Users\\\\[A-Za-z0-9._-]+)")
+ABS_HOME_RE = re.compile(r"(/[U]sers/[A-Za-z0-9._-]+|/[h]ome/[A-Za-z0-9._-]+|C:\\\\[U]sers\\\\[A-Za-z0-9._-]+)")
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 ALLOWED_EMAIL_DOMAINS = ("users.noreply.github.com", "meps.ahrq.gov", "example.com")
 
@@ -76,9 +76,9 @@ echo "=== [2/6] Data integrity: read-only exact-set manifest verification ==="
 echo "=== [3/6] Rebuild raw ARM64+NEON Mach-O and matched C baselines ==="
 mkdir -p build dist
 PYTHONPATH="$REPO_ROOT" "$PYTHON" silicon/codegen.py
-clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror \
+clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror \
   baselines/c/conindex_c.c -lm -o build/conindex_c
-clang -O3 -Wall -Wextra -Werror \
+clang -O3 -mcpu=native -Wall -Wextra -Werror \
   baselines/c/conindex_c_simd.c -lm -o build/conindex_c_simd
 
 echo "=== [4/6] Binary audit: <=65,536 B, nm -u empty, codesign -vvv, otool -tvj ==="

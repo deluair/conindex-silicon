@@ -327,8 +327,8 @@ def main() -> int:
 
     binaries = [
         ("arm64_neon", "Raw ARM64+NEON", BIN_ARM64),
-        ("neon_c", "NEON-C (-O3)", BIN_NEON_C),
-        ("scalar_c", "Scalar-C (-O3 no-vec)", BIN_SCALAR_C),
+        ("neon_c", "NEON-C (-O3 -mcpu=native)", BIN_NEON_C),
+        ("scalar_c", "Scalar-C (-O3 -mcpu=native no-vec)", BIN_SCALAR_C),
     ]
     for _, _, bpath in binaries:
         if not bpath.exists():

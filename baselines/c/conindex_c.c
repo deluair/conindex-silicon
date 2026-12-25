@@ -1,6 +1,6 @@
 /*
  * conindex_c.c - Matched Scalar-C baseline for conindex-silicon.
- * Compile with: clang -O3 -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra
+ * Compile with: clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize -Wall -Wextra -Werror
  *
  * Implements identical algorithm, timer boundaries, I/O format, TOCTOU guards,
  * IEEE-754 finiteness checks, and deterministic exit codes as dist/conindex_arm64.

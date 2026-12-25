@@ -1,11 +1,14 @@
 /*
- * conindex_c_simd.c - Matched NEON-C baseline for conindex-silicon.
- * Compile with: clang -O3 -Wall -Wextra -Werror
+ * conindex_c_simd.c - Algorithm-matched NEON-C baseline for conindex-silicon.
+ * Compile with: clang -O3 -mcpu=native -Wall -Wextra -Werror
  *
  * Uses explicit ARM64 NEON float64x2_t intrinsics (guarded by #if defined(__aarch64__))
- * with loop fission, 4x unrolling, register-resident NEON accumulators, pre-touched
- * workspace, identical timer boundaries, I/O format, TOCTOU guards, IEEE-754 finiteness
- * checks, and deterministic exit codes as dist/conindex_arm64 and Scalar-C.
+ * with the same three algorithmic fusions as dist/conindex_arm64:
+ *   1. Fused centered midrank * w pass (compute_centered_midrank_wd_neon, zero d_buf)
+ *   2. 3-outcome register-blocked 12-accumulator NEON dot kernel (neon_conc_dot_3)
+ *   3. Single-pass tie-group expenditure Gini + Q90/Q95/Q99 (tail_gini_and_q_neon)
+ * Strict IEEE-754 (no -ffast-math, no inline compute asm), identical timer boundaries,
+ * I/O format, TOCTOU guards, IEEE-754 finiteness checks, and deterministic exit codes.
  */
 
 #include <errno.h>
@@ -207,7 +210,7 @@ static uint32_t build_tie_groups(const double *sorted_vals, uint32_t n, uint32_t
     return g;
 }
 
-static double neon_sum_f64(const double *a, uint32_t n) {
+static double neon_sum_f64(const double *restrict a, uint32_t n) {
     uint32_t i = 0;
 #if defined(__aarch64__)
     float64x2_t acc0 = vdupq_n_f64(0.0);
@@ -257,11 +260,12 @@ static double neon_gather_reweight(
     return tot;
 }
 
-static void compute_centered_midrank_neon(
+/* Fused centered midrank AND wd[i] = w[i] * d[i] in ONE pass (zero d_buf traffic) */
+static void compute_centered_midrank_wd_neon(
     const double *restrict w,
     const uint32_t *restrict bounds,
     uint32_t n_groups,
-    double *restrict d_out,
+    double *restrict wd_out,
     double total_w
 ) {
     double inv_w = 1.0 / total_w;
@@ -272,7 +276,8 @@ static void compute_centered_midrank_neon(
         uint32_t len = b - a;
         if (len == 1) {
             double wt = w[a];
-            d_out[a] = (w_below + 0.5 * wt) * inv_w - 0.5;
+            double d_val = (w_below + 0.5 * wt) * inv_w - 0.5;
+            wd_out[a] = wt * d_val;
             w_below += wt;
         } else {
             double w_tie = neon_sum_f64(w + a, len);
@@ -281,15 +286,75 @@ static void compute_centered_midrank_neon(
 #if defined(__aarch64__)
             float64x2_t dv = vdupq_n_f64(d_val);
             for (; i + 3 < b; i += 4) {
-                vst1q_f64(d_out + i, dv);
-                vst1q_f64(d_out + i + 2, dv);
+                vst1q_f64(wd_out + i, vmulq_f64(vld1q_f64(w + i), dv));
+                vst1q_f64(wd_out + i + 2, vmulq_f64(vld1q_f64(w + i + 2), dv));
             }
-            for (; i + 1 < b; i += 2) vst1q_f64(d_out + i, dv);
+            for (; i + 1 < b; i += 2) {
+                vst1q_f64(wd_out + i, vmulq_f64(vld1q_f64(w + i), dv));
+            }
 #endif
-            for (; i < b; i++) d_out[i] = d_val;
+            for (; i < b; i++) wd_out[i] = w[i] * d_val;
             w_below += w_tie;
         }
     }
+}
+
+/* Single-pass O(N) tie-group expenditure Gini + Q90/Q95/Q99 with zero d/wd writes */
+static void tail_gini_and_q_neon(
+    const double *restrict w,
+    const double *restrict xs,
+    const uint32_t *restrict bounds,
+    uint32_t n_groups,
+    uint32_t n,
+    double total_w,
+    double *restrict sum_wx_out,
+    double *restrict sum_wxd_out,
+    uint32_t q_idx_out[3]
+) {
+    q_idx_out[0] = n - 1;
+    q_idx_out[1] = n - 1;
+    q_idx_out[2] = n - 1;
+
+    double inv_w = 1.0 / total_w;
+    double t0 = 0.90 * total_w;
+    double t1 = 0.95 * total_w;
+    double t2 = 0.99 * total_w;
+
+    double w_below = 0.0;
+    double sum_wx = 0.0;
+    double sum_wxd = 0.0;
+    int found = 0;
+
+    for (uint32_t g = 0; g < n_groups; g++) {
+        uint32_t a = bounds[g];
+        uint32_t b = bounds[g + 1];
+        uint32_t len = b - a;
+        double w_tie = (len == 1) ? w[a] : neon_sum_f64(w + a, len);
+        double xv = xs[a];
+        double d_val = (w_below + 0.5 * w_tie) * inv_w - 0.5;
+        double wx_tie = w_tie * xv;
+        sum_wx += wx_tie;
+        sum_wxd += wx_tie * d_val;
+        w_below += w_tie;
+
+        if (found < 3) {
+            if (found == 0 && w_below >= t0) {
+                q_idx_out[0] = a;
+                found = 1;
+            }
+            if (found == 1 && w_below >= t1) {
+                q_idx_out[1] = a;
+                found = 2;
+            }
+            if (found == 2 && w_below >= t2) {
+                q_idx_out[2] = a;
+                found = 3;
+            }
+        }
+    }
+
+    *sum_wx_out = sum_wx;
+    *sum_wxd_out = sum_wxd;
 }
 
 static void neon_precompute_wd(
@@ -347,6 +412,84 @@ static void neon_conc_dot_pair(
     }
     *sum_wy_out = swy;
     *sum_wyd_out = swyd;
+}
+
+/* 3-outcome register-blocked, 4x-unrolled NEON dot kernel (12 FP64 accumulators) */
+static void neon_conc_dot_3(
+    const double *restrict w,
+    const double *restrict wd,
+    const double *restrict y0,
+    const double *restrict y1,
+    const double *restrict y2,
+    uint32_t n,
+    double *restrict out_wy,
+    double *restrict out_wyd
+) {
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    float64x2_t wy0a = vdupq_n_f64(0.0), wy0b = vdupq_n_f64(0.0);
+    float64x2_t wyd0a = vdupq_n_f64(0.0), wyd0b = vdupq_n_f64(0.0);
+    float64x2_t wy1a = vdupq_n_f64(0.0), wy1b = vdupq_n_f64(0.0);
+    float64x2_t wyd1a = vdupq_n_f64(0.0), wyd1b = vdupq_n_f64(0.0);
+    float64x2_t wy2a = vdupq_n_f64(0.0), wy2b = vdupq_n_f64(0.0);
+    float64x2_t wyd2a = vdupq_n_f64(0.0), wyd2b = vdupq_n_f64(0.0);
+    for (; i + 3 < n; i += 4) {
+        float64x2_t vw0 = vld1q_f64(w + i);
+        float64x2_t vw1 = vld1q_f64(w + i + 2);
+        float64x2_t vwd0 = vld1q_f64(wd + i);
+        float64x2_t vwd1 = vld1q_f64(wd + i + 2);
+
+        float64x2_t va0 = vld1q_f64(y0 + i);
+        float64x2_t va1 = vld1q_f64(y0 + i + 2);
+        wy0a = vfmaq_f64(wy0a, vw0, va0);
+        wy0b = vfmaq_f64(wy0b, vw1, va1);
+        wyd0a = vfmaq_f64(wyd0a, vwd0, va0);
+        wyd0b = vfmaq_f64(wyd0b, vwd1, va1);
+
+        float64x2_t vb0 = vld1q_f64(y1 + i);
+        float64x2_t vb1 = vld1q_f64(y1 + i + 2);
+        wy1a = vfmaq_f64(wy1a, vw0, vb0);
+        wy1b = vfmaq_f64(wy1b, vw1, vb1);
+        wyd1a = vfmaq_f64(wyd1a, vwd0, vb0);
+        wyd1b = vfmaq_f64(wyd1b, vwd1, vb1);
+
+        float64x2_t vc0 = vld1q_f64(y2 + i);
+        float64x2_t vc1 = vld1q_f64(y2 + i + 2);
+        wy2a = vfmaq_f64(wy2a, vw0, vc0);
+        wy2b = vfmaq_f64(wy2b, vw1, vc1);
+        wyd2a = vfmaq_f64(wyd2a, vwd0, vc0);
+        wyd2b = vfmaq_f64(wyd2b, vwd1, vc1);
+    }
+    double swy0 = vaddvq_f64(vaddq_f64(wy0a, wy0b));
+    double swyd0 = vaddvq_f64(vaddq_f64(wyd0a, wyd0b));
+    double swy1 = vaddvq_f64(vaddq_f64(wy1a, wy1b));
+    double swyd1 = vaddvq_f64(vaddq_f64(wyd1a, wyd1b));
+    double swy2 = vaddvq_f64(vaddq_f64(wy2a, wy2b));
+    double swyd2 = vaddvq_f64(vaddq_f64(wyd2a, wyd2b));
+#else
+    double swy0 = 0.0, swyd0 = 0.0;
+    double swy1 = 0.0, swyd1 = 0.0;
+    double swy2 = 0.0, swyd2 = 0.0;
+#endif
+    for (; i < n; i++) {
+        double wi = w[i];
+        double wdi = wd[i];
+        double a = y0[i];
+        double b = y1[i];
+        double c = y2[i];
+        swy0 += wi * a;
+        swyd0 += wdi * a;
+        swy1 += wi * b;
+        swyd1 += wdi * b;
+        swy2 += wi * c;
+        swyd2 += wdi * c;
+    }
+    out_wy[0] = swy0;
+    out_wy[1] = swy1;
+    out_wy[2] = swy2;
+    out_wyd[0] = swyd0;
+    out_wyd[1] = swyd1;
+    out_wyd[2] = swyd2;
 }
 
 static void neon_tail_es_accum(
@@ -592,7 +735,6 @@ int main(int argc, char **argv) {
     double *z_s = (double *)malloc((size_t)K * N * sizeof(double));
     uint32_t *psu_s = (uint32_t *)malloc((size_t)N * sizeof(uint32_t));
     uint32_t *inc_bounds = (uint32_t *)malloc((size_t)(N + 1) * sizeof(uint32_t));
-    double *d_buf = (double *)malloc((size_t)N * sizeof(double));
     double *wb_buf = (double *)malloc((size_t)N * sizeof(double));
     double *wd_buf = (double *)malloc((size_t)N * sizeof(double));
     double *x_s = (double *)malloc((size_t)T * N * sizeof(double));
@@ -611,7 +753,7 @@ int main(int argc, char **argv) {
     uint8_t *out_buf = (uint8_t *)calloc(1, out_size);
 
     if (!perm || !perm_tmp || !w_s || !rank_s || !y_s || !z_s || !psu_s || !inc_bounds ||
-        !d_buf || !wb_buf || !wd_buf || !x_s || !wx_s || !psux_s || !x_bounds || !mult || !out_buf ||
+        !wb_buf || !wd_buf || !x_s || !wx_s || !psux_s || !x_bounds || !mult || !out_buf ||
         (B >= 2 && (!boot_store || !boot_tmp))) {
         return EXIT_ALLOC;
     }
@@ -625,7 +767,6 @@ int main(int argc, char **argv) {
     pretouch_buf(z_s, (size_t)K * N * sizeof(double));
     pretouch_buf(psu_s, (size_t)N * sizeof(uint32_t));
     pretouch_buf(inc_bounds, (size_t)(N + 1) * sizeof(uint32_t));
-    pretouch_buf(d_buf, (size_t)N * sizeof(double));
     pretouch_buf(wb_buf, (size_t)N * sizeof(double));
     pretouch_buf(wd_buf, (size_t)N * sizeof(double));
     pretouch_buf(x_s, (size_t)T * N * sizeof(double));
@@ -673,8 +814,7 @@ int main(int argc, char **argv) {
 
     uint32_t inc_ng = build_tie_groups(rank_s, N, inc_bounds);
     double total_w = neon_sum_f64(w_s, N);
-    compute_centered_midrank_neon(w_s, inc_bounds, inc_ng, d_buf, total_w);
-    neon_precompute_wd(w_s, d_buf, wd_buf, N);
+    compute_centered_midrank_wd_neon(w_s, inc_bounds, inc_ng, wd_buf, total_w);
     out_vals[0] = total_w;
 
     /* 2. Point estimates for M outcomes (register-resident 4x-unrolled NEON) */
@@ -705,7 +845,8 @@ int main(int argc, char **argv) {
         row[3] = e_val;
     }
 
-    /* 3. Pre-sort each expenditure tail variable once + Gini, Q_90/95/99, ES_90/95/99 */
+    /* 3. Pre-sort each expenditure tail variable once + fused Gini & Q_90/95/99 + ES_90/95/99
+       (Preserves wd_buf intact for WDW decomposition) */
     const double alphas[3] = {0.90, 0.95, 0.99};
     for (uint32_t t = 0; t < T; t++) {
         const double *xt_raw = x_in + (size_t)t * N;
@@ -721,12 +862,10 @@ int main(int argc, char **argv) {
         }
         uint32_t *xb = x_bounds + (size_t)t * (N + 1);
         x_ngroups[t] = build_tie_groups(xs, N, xb);
-        double *dx = wb_buf;
-        compute_centered_midrank_neon(wx, xb, x_ngroups[t], dx, total_w);
-        neon_precompute_wd(wx, dx, wd_buf, N);
 
         double swx = 0.0, swxd = 0.0;
-        neon_conc_dot_pair(wx, wd_buf, xs, N, &swx, &swxd);
+        uint32_t q_idx[3];
+        tail_gini_and_q_neon(wx, xs, xb, x_ngroups[t], N, total_w, &swx, &swxd, q_idx);
         double mu_x = swx / total_w;
         if (mu_x <= 0.0) {
             rc = EXIT_ZERO_MEAN;
@@ -736,17 +875,6 @@ int main(int argc, char **argv) {
         trow[0] = mu_x;
         trow[1] = (2.0 * swxd) / swx;
 
-        uint32_t q_idx[3] = {N - 1, N - 1, N - 1};
-        double thresh[3] = {alphas[0] * total_w, alphas[1] * total_w, alphas[2] * total_w};
-        int found = 0;
-        double cw = 0.0;
-        for (uint32_t i = 0; i < N && found < 3; i++) {
-            cw += wx[i];
-            while (found < 3 && cw >= thresh[found]) {
-                q_idx[found] = i;
-                found++;
-            }
-        }
         for (int a = 0; a < 3; a++) {
             double qv = xs[q_idx[a]];
             double exc = 0.0;
@@ -756,10 +884,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* 4. Wagstaff-van Doorslaer-Watanabe (2003) Linear Decomposition of y[0] */
+    /* 4. Wagstaff-van Doorslaer-Watanabe (2003) Linear Decomposition of y[0]
+       (wd_buf still holds w_s * d_inc intact from Stage 1) */
     {
-        neon_precompute_wd(w_s, d_buf, wd_buf, N);
-
         uint32_t pdim = K + 1;
         double a_mat[(MAX_K + 1) * (MAX_K + 1)];
         double b_vec[MAX_K + 1];
@@ -843,18 +970,31 @@ int main(int argc, char **argv) {
                 }
             }
 
-            /* Income-ranked pass (O(N), loop-fissioned 4x-unrolled register-resident NEON) */
+            /* Income-ranked pass (O(N), fused midrank*w + 3-outcome register-blocked NEON) */
             double tot_wb = neon_gather_reweight(w_s, psu_s, mult, wb_buf, N);
             if (tot_wb <= 0.0) {
                 rc = EXIT_SPARSE_BOOT;
                 goto cleanup;
             }
-            compute_centered_midrank_neon(wb_buf, inc_bounds, inc_ng, d_buf, tot_wb);
-            neon_precompute_wd(wb_buf, d_buf, wd_buf, N);
-            for (uint32_t m = 0; m < M; m++) {
+            compute_centered_midrank_wd_neon(wb_buf, inc_bounds, inc_ng, wd_buf, tot_wb);
+
+            double sum_wy_b[MAX_M];
+            double sum_wyd_b[MAX_M];
+            uint32_t m = 0;
+            for (; m + 3 <= M; m += 3) {
+                const double *y0m = y_s + (size_t)m * N;
+                const double *y1m = y0m + N;
+                const double *y2m = y1m + N;
+                neon_conc_dot_3(wb_buf, wd_buf, y0m, y1m, y2m, N, &sum_wy_b[m], &sum_wyd_b[m]);
+            }
+            for (; m < M; m++) {
                 const double *ym = y_s + (size_t)m * N;
-                double swy = 0.0, swyd = 0.0;
-                neon_conc_dot_pair(wb_buf, wd_buf, ym, N, &swy, &swyd);
+                neon_conc_dot_pair(wb_buf, wd_buf, ym, N, &sum_wy_b[m], &sum_wyd_b[m]);
+            }
+
+            for (m = 0; m < M; m++) {
+                double swy = sum_wy_b[m];
+                double swyd = sum_wyd_b[m];
                 if (swy == 0.0) {
                     rc = EXIT_SPARSE_BOOT;
                     goto cleanup;
@@ -863,7 +1003,8 @@ int main(int argc, char **argv) {
                 int is_bin = (int)((hdr.binary_mask >> m) & 1U);
                 if (is_bin &&
                     (mu_b <= 0.0 || mu_b >= 1.0 ||
-                     ((1.0 - mu_b) <= 1e-12 && binary_is_all_one_weighted(wb_buf, ym, N)))) {
+                     ((1.0 - mu_b) <= 1e-12 &&
+                      binary_is_all_one_weighted(wb_buf, y_s + (size_t)m * N, N)))) {
                     rc = EXIT_SPARSE_BOOT;
                     goto cleanup;
                 }
@@ -873,17 +1014,16 @@ int main(int argc, char **argv) {
                 boot_store[(size_t)(3 * m + 2) * B + b] = is_bin ? ((8.0 * swyd) / tot_wb) : 0.0;
             }
 
-            /* Expenditure-ranked tail pass (O(N), 4x-unrolled register-resident NEON) */
+            /* Expenditure-ranked tail pass (O(N), fused single-pass Gini+Q + 4x NEON ES) */
             for (uint32_t t = 0; t < T; t++) {
                 const double *xs = x_s + (size_t)t * N;
                 const double *wx = wx_s + (size_t)t * N;
                 const uint32_t *psux = psux_s + (size_t)t * N;
                 const uint32_t *xb = x_bounds + (size_t)t * (N + 1);
                 double tot_wbx = neon_gather_reweight(wx, psux, mult, wb_buf, N);
-                compute_centered_midrank_neon(wb_buf, xb, x_ngroups[t], d_buf, tot_wbx);
-                neon_precompute_wd(wb_buf, d_buf, wd_buf, N);
                 double swx = 0.0, swxd = 0.0;
-                neon_conc_dot_pair(wb_buf, wd_buf, xs, N, &swx, &swxd);
+                uint32_t q_idx[3];
+                tail_gini_and_q_neon(wb_buf, xs, xb, x_ngroups[t], N, tot_wbx, &swx, &swxd, q_idx);
                 if (swx <= 0.0) {
                     rc = EXIT_SPARSE_BOOT;
                     goto cleanup;
@@ -891,17 +1031,6 @@ int main(int argc, char **argv) {
                 size_t base = (size_t)(3 * M + 7 * t);
                 boot_store[(base + 0) * B + b] = (2.0 * swxd) / swx;
 
-                uint32_t q_idx[3] = {N - 1, N - 1, N - 1};
-                double thresh[3] = {alphas[0] * tot_wbx, alphas[1] * tot_wbx, alphas[2] * tot_wbx};
-                int found = 0;
-                double cw = 0.0;
-                for (uint32_t i = 0; i < N && found < 3; i++) {
-                    cw += wb_buf[i];
-                    while (found < 3 && cw >= thresh[found]) {
-                        q_idx[found] = i;
-                        found++;
-                    }
-                }
                 for (int a = 0; a < 3; a++) {
                     double qv = xs[q_idx[a]];
                     double exc = 0.0;
@@ -1001,7 +1130,6 @@ cleanup:
     free(x_s);
     free(wd_buf);
     free(wb_buf);
-    free(d_buf);
     free(inc_bounds);
     free(psu_s);
     free(z_s);
